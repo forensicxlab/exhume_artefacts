@@ -1,7 +1,11 @@
 //! Shared WhatsApp store interpretation used by the iOS and macOS adapters.
 
+use crate::core::identity::{
+    AccountReference, ContactObservation, ConversationKind, MESSAGE_IDENTITY_SCHEMA,
+    MessageIdentity, ObservedName, whatsapp_identifiers,
+};
 use crate::core::records::{AppInfo, ChatMessage, Conversation, Direction, MessageState, Party};
-use crate::core::{ObjectParsed, ParserInput, TimelineEvent};
+use crate::core::{ObjectParsed, ParserInput, ParserIssue, ParserIssueCode, TimelineEvent};
 use crate::formats::sqlite::{
     SqliteConnection, SqliteEvidence, SqliteSchema, SqliteStatement, select_column,
 };
@@ -28,14 +32,33 @@ pub(crate) fn run_whatsapp(
     cfg: &WhatsAppConfig,
     input: ParserInput,
     sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+    diagnostic: &mut dyn FnMut(ParserIssue) -> Result<()>,
 ) -> Result<()> {
-    let evidence = SqliteEvidence::from_input(input, "ChatStorage.sqlite")?;
+    let (evidence, contacts) = super::contacts::stage(input, diagnostic)?;
     let conn = SqliteConnection::open(evidence.path())?;
     let schema = conn.schema()?;
+    if !schema.has_table("ZWAMESSAGE") && schema.has_table("ZWAADDRESSBOOKCONTACT") {
+        return super::contacts::emit(cfg, &evidence, &evidence, sink, diagnostic);
+    }
     validate_schema(&schema)?;
 
     emit_chats(cfg, &conn, &schema, &evidence, sink)?;
-    emit_messages(cfg, &conn, &schema, &evidence, sink)?;
+    emit_messages(cfg, &conn, &schema, &evidence, sink, diagnostic)?;
+    if let Some(contacts) = contacts {
+        // Prepare the auxiliary reader before emitting, then let sink and
+        // diagnostic callback failures propagate without being swallowed.
+        match SqliteConnection::open(contacts.path()).and_then(|conn| conn.schema()) {
+            Ok(schema) if schema.has_column("ZWAADDRESSBOOKCONTACT", "Z_PK") => {
+                super::contacts::emit(cfg, &contacts, &evidence, sink, diagnostic)?
+            }
+            _ => diagnostic(ParserIssue {
+                code: ParserIssueCode::RecordParse,
+                unit: None,
+                message: "ContactsV2.sqlite companion has an unreadable or unsupported schema"
+                    .into(),
+            })?,
+        }
+    }
 
     Ok(())
 }
@@ -191,10 +214,11 @@ fn emit_chats(
     conn.query_rows(&sql, |row| {
         let chat_pk = row.i64(0).context("chat row missing Z_PK")?;
         let last_message_text = row.text(10);
-        let json = json!({
+        let mut json = json!({
             "platform": cfg.platform,
             "app": cfg.app_label,
             "record_type": "chat",
+            "contact_observation": null,
             "source": source_json(cfg, evidence, "ZWACHATSESSION", chat_pk),
             "chat": {
                 "rowid": chat_pk,
@@ -212,6 +236,39 @@ fn emit_chats(
                 "last_message": apple_absolute_to_json(row.f64(9)),
             },
         });
+        let contact_jid = row.text(1);
+        if !contact_jid
+            .as_deref()
+            .is_some_and(|jid| jid.ends_with("@g.us"))
+        {
+            let mut account = contact_jid
+                .as_deref()
+                .filter(|jid| is_user_jid(jid))
+                .map_or_else(
+                    || AccountReference {
+                        local_id: format!("chat:{chat_pk}"),
+                        provider: "whatsapp".into(),
+                        identifiers: contact_jid
+                            .as_deref()
+                            .map(|jid| whatsapp_identifiers(jid, "ZWACHATSESSION.ZCONTACTJID"))
+                            .unwrap_or_default(),
+                        is_self: None,
+                    },
+                    |jid| whatsapp_account(jid, false, "ZWACHATSESSION.ZCONTACTJID"),
+                );
+            account.is_self = None;
+            json["contact_observation"] = serde_json::to_value(ContactObservation::new(
+                account,
+                row.text(3)
+                    .into_iter()
+                    .map(|value| ObservedName {
+                        value,
+                        kind: "contact_name".into(),
+                        field: "ZWACHATSESSION.ZPARTNERNAME".into(),
+                    })
+                    .collect(),
+            ))?;
+        }
 
         sink(ObjectParsed {
             parser: cfg.parser_name,
@@ -228,6 +285,7 @@ fn emit_messages(
     schema: &SqliteSchema,
     evidence: &SqliteEvidence,
     sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+    diagnostic: &mut dyn FnMut(ParserIssue) -> Result<()>,
 ) -> Result<()> {
     let has_chat_join = schema.has_table("ZWACHATSESSION")
         && schema.has_column("ZWACHATSESSION", "Z_PK")
@@ -248,6 +306,24 @@ fn emit_messages(
     };
 
     let (media_join, has_media_join) = media_join(schema);
+    let has_info_join = schema.has_column("ZWAMESSAGE", "ZMESSAGEINFO")
+        && schema.has_column("ZWAMESSAGEINFO", "Z_PK");
+    let info_join = if has_info_join {
+        "LEFT JOIN ZWAMESSAGEINFO info ON info.Z_PK = m.ZMESSAGEINFO"
+    } else {
+        ""
+    };
+    let has_receipt = has_info_join && schema.has_column("ZWAMESSAGEINFO", "ZRECEIPTINFO");
+    let receipt_blob = if has_receipt {
+        "CASE WHEN length(info.ZRECEIPTINFO)<=1048576 THEN info.ZRECEIPTINFO ELSE NULL END"
+    } else {
+        "NULL"
+    };
+    let receipt_length = if has_receipt {
+        "length(info.ZRECEIPTINFO)"
+    } else {
+        "NULL"
+    };
 
     let sql = format!(
         r#"
@@ -289,11 +365,15 @@ fn emit_messages(
             {},
             {},
             {},
+            {},
+            {},
+            {},
             {}
         FROM ZWAMESSAGE m
         {chat_join}
         {group_join}
         {media_join}
+        {info_join}
         ORDER BY m.ZMESSAGEDATE, m.Z_PK;
         "#,
         select_column(schema, "ZWAMESSAGE", "m", "ZSTANZAID", "stanza_id"),
@@ -482,9 +562,14 @@ fn emit_messages(
             "ZMETADATA",
             "metadata_blob"
         ),
+        receipt_blob,
+        receipt_length,
+        select_column(schema, "ZWAMESSAGE", "m", "ZMESSAGEINFO", "message_info_pk"),
     );
 
-    conn.query_rows(&sql, |row| emit_message(cfg, row, evidence, sink))
+    conn.query_rows(&sql, |row| {
+        emit_message(cfg, row, evidence, sink, diagnostic)
+    })
 }
 
 fn media_join(schema: &SqliteSchema) -> (&'static str, bool) {
@@ -512,9 +597,34 @@ fn emit_message(
     row: &SqliteStatement<'_>,
     evidence: &SqliteEvidence,
     sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+    diagnostic: &mut dyn FnMut(ParserIssue) -> Result<()>,
 ) -> Result<()> {
     let message_pk = row.i64(0).context("message row missing Z_PK")?;
-    let text = row.text(2);
+    let poll = if row.i64(4) == Some(46) {
+        let decoded = row
+            .blob(38)
+            .context("poll receipt is absent or exceeds the byte limit")
+            .and_then(|bytes| super::poll::decode(&bytes));
+        match decoded {
+            Ok(value) => value,
+            Err(error) => {
+                diagnostic(ParserIssue {
+                    code: ParserIssueCode::RecordParse,
+                    unit: u64::try_from(message_pk).ok(),
+                    message: format!(
+                        "ZWAMESSAGE row {message_pk}, ZWAMESSAGEINFO row {:?}, ZRECEIPTINFO: {error}",
+                        row.i64(40)
+                    ),
+                })?;
+                Value::Null
+            }
+        }
+    } else {
+        Value::Null
+    };
+    let text = row
+        .text(2)
+        .or_else(|| poll["question"].as_str().map(str::to_owned));
     let is_from_me = row.bool(3);
     let media = media_json(row);
     let classification = classify_message(row, text.as_deref(), media.is_object());
@@ -526,6 +636,76 @@ fn emit_message(
         .unwrap_or_else(|| "unknown".to_string());
     let counterpart_jid = row.text(10).or_else(|| row.text(17));
 
+    let chat_jid = row.text(14);
+    let conversation_kind = if chat_jid
+        .as_deref()
+        .is_some_and(|jid| jid.ends_with("@g.us"))
+    {
+        ConversationKind::Group
+    } else if chat_jid.as_deref().is_some_and(is_user_jid) {
+        ConversationKind::Direct
+    } else {
+        ConversationKind::Unknown
+    };
+    let author = if is_from_me == Some(true) {
+        Some(
+            row.text(10)
+                .filter(|jid| is_user_jid(jid))
+                .map_or_else(whatsapp_owner, |jid| {
+                    whatsapp_account(&jid, true, "ZWAMESSAGE.ZFROMJID")
+                }),
+        )
+    } else if is_from_me == Some(false) {
+        row.text(17)
+            .filter(|jid| is_user_jid(jid))
+            .or_else(|| row.text(10).filter(|jid| is_user_jid(jid)))
+            .or_else(|| {
+                (conversation_kind == ConversationKind::Direct)
+                    .then(|| chat_jid.clone())
+                    .flatten()
+            })
+            .map(|jid| {
+                whatsapp_account(
+                    &jid,
+                    false,
+                    "ZWAMESSAGE.ZFROMJID|ZWAGROUPMEMBER.ZMEMBERJID|ZWACHATSESSION.ZCONTACTJID",
+                )
+            })
+    } else {
+        None
+    };
+    let recipients = if conversation_kind == ConversationKind::Direct {
+        match is_from_me {
+            Some(true) => row
+                .text(11)
+                .filter(|jid| is_user_jid(jid))
+                .or(chat_jid)
+                .map(|jid| {
+                    whatsapp_account(&jid, false, "ZWAMESSAGE.ZTOJID|ZWACHATSESSION.ZCONTACTJID")
+                })
+                .into_iter()
+                .collect(),
+            Some(false) => vec![
+                row.text(11)
+                    .filter(|jid| is_user_jid(jid))
+                    .map_or_else(whatsapp_owner, |jid| {
+                        whatsapp_account(&jid, true, "ZWAMESSAGE.ZTOJID")
+                    }),
+            ],
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let identity = MessageIdentity {
+        schema: MESSAGE_IDENTITY_SCHEMA.into(),
+        conversation_id: chat_id.clone(),
+        conversation_kind,
+        sender: author,
+        recipients,
+        counted_message: !matches!(classification.type_family, "service_or_system" | "reaction"),
+        native_message_id: row.text(1),
+    };
     let message = ChatMessage {
         parser: cfg.parser_name,
         platform: cfg.platform,
@@ -568,6 +748,8 @@ fn emit_message(
         state: MessageState::default(),
         source: source_json(cfg, evidence, "ZWAMESSAGE", message_pk),
         details: json!({
+            "poll": poll,
+            "poll_source": if row.i64(4) == Some(46) { json!({"table":"ZWAMESSAGEINFO", "rowid":row.i64(40), "field":"ZRECEIPTINFO", "bytes":row.i64(39)}) } else { Value::Null },
             "message": {
                 "rowid": message_pk,
                 "stanza_id": row.text(1),
@@ -600,7 +782,9 @@ fn emit_message(
         }),
     };
 
-    sink(message.into())?;
+    let mut object: ObjectParsed = message.into();
+    object.json["communication_identity"] = serde_json::to_value(identity)?;
+    sink(object)?;
 
     if classification.emit_attachment {
         emit_attachment(
@@ -615,6 +799,34 @@ fn emit_message(
     }
 
     Ok(())
+}
+
+fn is_user_jid(jid: &str) -> bool {
+    whatsapp_identifiers(jid, "jid")
+        .first()
+        .is_some_and(|id| id.canonical.is_some())
+}
+
+fn whatsapp_owner() -> AccountReference {
+    AccountReference {
+        local_id: "owner".into(),
+        provider: "whatsapp".into(),
+        identifiers: Vec::new(),
+        is_self: Some(true),
+    }
+}
+
+fn whatsapp_account(jid: &str, is_self: bool, field: &str) -> AccountReference {
+    AccountReference {
+        local_id: if is_self {
+            "owner".into()
+        } else {
+            format!("jid:{jid}")
+        },
+        provider: "whatsapp".into(),
+        identifiers: whatsapp_identifiers(jid, field),
+        is_self: Some(is_self),
+    }
 }
 
 fn emit_attachment(
@@ -641,7 +853,7 @@ fn emit_attachment(
         file_name.as_deref(),
         local_path.as_deref(),
         remote_url.as_deref(),
-        has_non_zero_location(row.i64(4), row.f64(26), row.f64(27)),
+        has_location(row.i64(4), row.f64(26), row.f64(27)),
     );
     let mime = mime_hint(
         kind,
@@ -741,6 +953,7 @@ fn classify_message(
     let type_family = match type_code {
         Some(0) if display_text.is_some() => "text",
         Some(0) => "empty_text",
+        Some(46) => "poll",
         Some(14) => "reaction",
         Some(7) => "link_preview",
         Some(code) if is_service_message_type(Some(code)) => "service_or_system",
@@ -872,7 +1085,7 @@ fn attachment_kind(
 ) -> &'static str {
     let hints = [file_name, local_path, remote_url];
 
-    if type_code == Some(4) || has_location || type_family.contains("location") {
+    if type_code == Some(5) || has_location || type_family.contains("location") {
         return "location";
     }
     if has_extension(
@@ -898,7 +1111,7 @@ fn attachment_kind(
     {
         return "audio";
     }
-    if has_extension(&hints, &[".vcf"]) {
+    if type_code == Some(4) || has_extension(&hints, &[".vcf"]) {
         return "contact";
     }
     if file_name.is_some() || local_path.is_some() || remote_url.is_some() {
@@ -960,28 +1173,32 @@ fn has_meaningful_attachment(row: &SqliteStatement<'_>) -> bool {
     let thumbnail_path = non_empty(row.text(22));
     let file_size = row.i64(28).unwrap_or(0);
 
-    local_path.is_some() || remote_url.is_some() || thumbnail_path.is_some() || file_size > 0
+    local_path.is_some()
+        || remote_url.is_some()
+        || thumbnail_path.is_some()
+        || file_size > 0
+        || has_location(type_code, row.f64(26), row.f64(27))
+        || (type_code == Some(4)
+            && (non_empty(row.text(24)).is_some() || non_empty(row.text(25)).is_some()))
 }
 
 fn is_service_message_type(type_code: Option<i64>) -> bool {
-    matches!(
-        type_code,
-        Some(10) | Some(46) | Some(55) | Some(59) | Some(66)
-    )
+    matches!(type_code, Some(10) | Some(55) | Some(59) | Some(66))
 }
 
-fn has_non_zero_location(
-    type_code: Option<i64>,
-    latitude: Option<f64>,
-    longitude: Option<f64>,
-) -> bool {
-    if type_code != Some(4) {
+fn has_location(type_code: Option<i64>, latitude: Option<f64>, longitude: Option<f64>) -> bool {
+    if type_code != Some(5) {
         return false;
     }
 
     latitude
         .zip(longitude)
-        .map(|(latitude, longitude)| latitude != 0.0 || longitude != 0.0)
+        .map(|(latitude, longitude)| {
+            latitude.is_finite()
+                && longitude.is_finite()
+                && (-90.0..=90.0).contains(&latitude)
+                && (-180.0..=180.0).contains(&longitude)
+        })
         .unwrap_or(false)
 }
 

@@ -354,6 +354,23 @@ impl UnlockedKeyring {
         self.items.iter().map(|item| &item.metadata)
     }
 
+    /// Recover one exact native item ID, including items without unique text
+    /// attributes. Duplicate IDs remain ambiguous rather than selecting a value.
+    pub fn recover_item(&self, id: u32, cancel: Option<&AtomicBool>) -> Result<RecoveredSecret> {
+        check_cancel(cancel)?;
+        let mut matches = self.items.iter().filter(|item| item.metadata.id == id);
+        let item = matches.next().ok_or(KeyringError::ItemNotFound)?;
+        if matches.next().is_some() {
+            return Err(KeyringError::AmbiguousItem);
+        }
+        Ok(RecoveredSecret {
+            value: ParserSecret::new(self.plaintext[item.secret.clone()].to_vec()),
+            item_id: item.metadata.id,
+            index_offset: item.metadata.index_offset,
+            decrypted_offset: item.metadata.decrypted_offset,
+        })
+    }
+
     /// Select one item by exact decrypted text attributes. Empty selection and
     /// duplicate names are rejected. Ambiguity never chooses the first secret.
     pub fn recover_secret(

@@ -1,13 +1,45 @@
 # exhume_artefacts
 
+## Contact/account observations (0.7)
+
+`core::identity` supplies typed identifiers, source-local account references and
+name observations. Signal, iOS/macOS WhatsApp, Apple Messages and iOS/macOS Contacts
+emit `contact_observation` blocks; additional contact records include Messages
+handles and WhatsApp's optional ContactsV2 store. Chat parsers also add explicit
+`communication_identity` sender/recipient information without changing `chat.v1`.
+Phone normalization preserves original values and extensions, uses E.164 where
+possible, and requires explicit country context for national numbers. Matching
+phone numbers or names does not establish a person's identity. These additions are part of the 0.7 API.
+
+Apple WhatsApp also interprets the observed poll receipt envelope and location
+rows. Apple Messages can recover missing plain text from bounded typedstream
+`attributedBody` archives. Unsupported or damaged structured content produces
+source-row diagnostics while recoverable fields remain available. Poll vote
+totals and selection mode remain unknown when not established from the source.
+
 The `exhume_artefacts` documentation is maintained at [forensicxlab.com](https://www.forensicxlab.com/docs/exhume_artefacts/getting-started).
 
 ## Public API and CLI builds
 
-Parser imports use `parsers::android`, `parsers::ios` and `parsers::windows`.
+Application parsers use `parsers::apps::<application>`, for example
+`parsers::apps::whatsapp::{IosWhatsAppParser, MacosWhatsAppParser}` and
+`parsers::apps::signal::SignalDesktopParser`. Each application owns its platform
+adapters, schema-specific decoding, contacts, attachments and tests in one folder.
+Shared engines stay private to that application; different database families do
+not have to share an engine.
+
+Operating-system artefacts use `parsers::android`, `parsers::ios`,
+`parsers::macos`, `parsers::windows` and `parsers::linux`. These include system
+address books, telephony providers, permissions, credential stores and application
+installation/container records. The platform `applications/` folders describe
+OS-maintained application inventory, not individual applications' content.
+Existing application type imports under platform modules remain re-exports of
+the same types; `parsers::windows::pml` exposes the Process Monitor module now owned
+by `parsers::apps::procmon`. Registry identifiers, evidence discovery rules and
+output schemas are independent of this source layout and remain unchanged.
+
 SQLCipher helpers use `formats::sqlite::sqlcipher`. The former `parsers::mobile`,
 top-level Windows module aliases and root `sqlcipher` alias have been removed.
-Parser registry identifiers are unchanged.
 
 Distributed CLI binaries include SQLCipher. Library consumers opt in with the
 `sqlcipher` feature. Native Windows release builds use

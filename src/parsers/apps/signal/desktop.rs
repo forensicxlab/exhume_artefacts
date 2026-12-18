@@ -27,6 +27,10 @@
 //! diagnostic entry points forward these issues; `run_into` writes them as JSONL
 //! to stderr. Diagnostic-handler and stderr-write failures abort parsing.
 
+use crate::core::identity::{
+    AccountReference, ContactObservation, ConversationKind, Identifier, IdentifierNamespace,
+    MESSAGE_IDENTITY_SCHEMA, MessageIdentity, ObservedName, signal_identifier,
+};
 use crate::core::records::{
     AppInfo, Attachment, ChatMessage, Conversation, Direction, MessageState, Party,
 };
@@ -60,6 +64,7 @@ const PLATFORM: &str = "desktop";
 /// events, ...) is a system/state row that is not a chat message.
 const CHAT_TYPES: &[&str] = &["incoming", "outgoing"];
 const TIMER_UPDATE_KIND: &str = "signal.expiration_timer_update";
+const CONVERSATION_EVENT_KIND: &str = "signal.conversation_event";
 
 /// Columns without which a table is not Signal's, whatever its name.
 const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
@@ -147,6 +152,7 @@ struct ConvInfo {
     last_message_cache: Value,
     /// Service ids of the group members (empty for a one-to-one conversation).
     member_ids: Vec<String>,
+    identifiers: Vec<Identifier>,
 }
 
 /// Everything known about the conversations of one database.
@@ -159,6 +165,7 @@ struct Directory {
     me: Option<String>,
     /// The device owner's own conversation ("Note to Self").
     own_conversation: Option<String>,
+    account_conversations: HashMap<String, String>,
 }
 
 /// Read status of the revisions of edited messages, from `edited_messages`:
@@ -166,6 +173,66 @@ struct Directory {
 type EditReadStatus = HashMap<(String, i64), i64>;
 
 impl Directory {
+    fn is_owner(&self, identifiers: &[Identifier]) -> Option<bool> {
+        let owner = signal_identifier(self.me.as_deref()?, "items.uuid_id").account_key()?;
+        let keys: std::collections::BTreeSet<_> = identifiers
+            .iter()
+            .filter_map(Identifier::account_key)
+            .collect();
+        if keys.len() == 1 {
+            Some(keys.contains(&owner))
+        } else {
+            None
+        }
+    }
+
+    fn account(&self, id: &str, conv: &ConvInfo) -> AccountReference {
+        AccountReference {
+            local_id: format!("conversation:{id}"),
+            provider: "signal".into(),
+            identifiers: conv.identifiers.clone(),
+            is_self: self.is_owner(&conv.identifiers),
+        }
+    }
+
+    fn owner_account(&self) -> AccountReference {
+        if let Some(id) = &self.own_conversation
+            && let Some(conv) = self.conversations.get(id)
+        {
+            return self.account(id, conv);
+        }
+        AccountReference {
+            local_id: "owner".into(),
+            provider: "signal".into(),
+            identifiers: self
+                .me
+                .iter()
+                .map(|id| signal_identifier(id, "items.uuid_id"))
+                .collect(),
+            is_self: Some(true),
+        }
+    }
+
+    fn author_account(&self, service: &str) -> AccountReference {
+        if let Some(id) = self.account_conversations.get(service)
+            && let Some(conv) = self.conversations.get(id)
+        {
+            return self.account(id, conv);
+        }
+        AccountReference {
+            local_id: format!("service:{service}"),
+            provider: "signal".into(),
+            identifiers: vec![signal_identifier(
+                service,
+                "messages.sourceServiceId|sourceUuid",
+            )],
+            is_self: self.is_owner(&[signal_identifier(
+                service,
+                "messages.sourceServiceId|sourceUuid",
+            )]),
+        }
+    }
+
     fn party(&self, service_id: &str) -> Party {
         Party {
             id: Some(service_id.to_owned()),
@@ -455,6 +522,7 @@ impl Parser for SignalDesktopParser {
             "mobile.communication.message" => "mobile.communication.message",
             "mobile.communication.attachment" => "mobile.communication.attachment",
             TIMER_UPDATE_KIND => TIMER_UPDATE_KIND,
+            CONVERSATION_EVENT_KIND => CONVERSATION_EVENT_KIND,
             _ => return Vec::new(),
         };
         let Some(ts_unix_ms) = obj.json["timestamps"]["message"]["unix_ms"].as_i64() else {
@@ -690,6 +758,7 @@ fn load_directory(
     let mut conversations = BTreeMap::new();
     let mut names = HashMap::new();
     let mut own_conversation = None;
+    let mut account_conversations = HashMap::new();
 
     conn.query_rows(&sql, |row| {
         let id = row.text(1);
@@ -719,6 +788,7 @@ fn load_directory(
             .find_map(Clone::clone);
 
         if let Some(service_id) = &service_id {
+            account_conversations.insert(service_id.clone(), id.clone());
             if me.as_deref() == Some(service_id.as_str()) {
                 own_conversation = Some(id.clone());
             }
@@ -727,6 +797,31 @@ fn load_directory(
             }
         }
 
+        let mut identifiers = Vec::new();
+        for (value, field) in [
+            (non_empty(row.text(4)), "conversations.serviceId"),
+            (non_empty(row.text(5)), "conversations.uuid"),
+            (text_of("serviceId"), "conversations.json.serviceId"),
+            (text_of("uuid"), "conversations.json.uuid"),
+        ] {
+            if let Some(value) = value {
+                identifiers.push(signal_identifier(&value, field));
+            }
+        }
+        if let Some(pni) = text_of("pni") {
+            identifiers.push(Identifier::new(
+                IdentifierNamespace::SignalPni,
+                &pni,
+                "conversations.json.pni",
+            ));
+        }
+        if let Some(phone) = &e164 {
+            identifiers.push(Identifier::new(
+                IdentifierNamespace::Phone,
+                phone,
+                "conversations.e164|json.e164",
+            ));
+        }
         conversations.insert(
             id,
             ConvInfo {
@@ -755,6 +850,7 @@ fn load_directory(
                     "received_at": unix_millis_to_json(blob["lastMessageReceivedAtMs"].as_i64()),
                 })),
                 member_ids: group_member_ids(&blob),
+                identifiers,
             },
         );
         Ok(())
@@ -765,6 +861,7 @@ fn load_directory(
         names,
         me,
         own_conversation,
+        account_conversations,
     })
 }
 
@@ -955,10 +1052,11 @@ fn emit_conversations(
     sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
 ) -> Result<()> {
     for (id, conv) in &directory.conversations {
-        let json = json!({
+        let mut json = json!({
             "platform": PLATFORM,
             "app": APP_LABEL,
             "record_type": "chat",
+            "contact_observation": null,
             "source": store.source("conversations", Some(id), conv.rowid),
             "chat": {
                 "rowid": conv.rowid,
@@ -988,6 +1086,25 @@ fn emit_conversations(
                 "last_active": unix_millis_to_json(conv.active_at),
             },
         });
+        if conv.conv_type.as_deref() != Some("group") && conv.group_id.is_none() {
+            let names = [
+                (&conv.contact_name, "contact_name"),
+                (&conv.profile_name, "profile_name"),
+                (&conv.nickname, "nickname"),
+                (&conv.username, "username"),
+            ]
+            .into_iter()
+            .filter_map(|(value, kind)| {
+                value.as_ref().map(|value| ObservedName {
+                    value: value.clone(),
+                    kind: kind.into(),
+                    field: format!("chat.{kind}"),
+                })
+            })
+            .collect();
+            json["contact_observation"] =
+                serde_json::to_value(ContactObservation::new(directory.account(id, conv), names))?;
+        }
         sink(ObjectParsed {
             parser: PARSER_NAME,
             kind: "mobile.communication.chat",
@@ -1090,10 +1207,6 @@ fn emit_messages(
                 )?;
             }
             let message_type = row.text(2).unwrap_or_default();
-            if !CHAT_TYPES.contains(&message_type.as_str()) && message_type != "timer-notification"
-            {
-                return Ok(());
-            }
             pending = Some((
                 MessageRow {
                     rowid,
@@ -1194,6 +1307,43 @@ fn emit_message(
                 "expire_timer_seconds": seconds,
                 "expiration_timer_update": update,
                 "flags": blob["flags"],
+            }),
+        });
+    }
+    if !CHAT_TYPES.contains(&message_type.as_str()) {
+        let known = message_type == "message-request-response-event";
+        if !matches!(
+            message_type.as_str(),
+            "message-request-response-event" | "group-v2-change" | "call-history"
+        ) {
+            diagnostic(ParserIssue {
+                code: ParserIssueCode::RecordParse,
+                unit: rowid.and_then(|id| u64::try_from(id).ok()),
+                message: format!(
+                    "{}: messages rowid {rowid:?}: conversation event retained without interpretation",
+                    store.evidence.source_label()
+                ),
+            })?;
+        }
+        return sink(ObjectParsed {
+            parser: PARSER_NAME,
+            kind: CONVERSATION_EVENT_KIND,
+            text: if known {
+                "Message request response".into()
+            } else {
+                format!("Conversation event: {message_type}")
+            },
+            json: json!({
+                "platform": PLATFORM, "app": APP_LABEL, "record_type": "conversation_event",
+                "source": store.source(T, message_id.as_deref(), rowid),
+                "chat": {"id": conversation_id, "name": conv.name},
+                "timestamps": {
+                    "message": unix_millis_to_json(row.sent_at.or_else(|| blob["sent_at"].as_i64())),
+                    "received": unix_millis_to_json(row.received_at_ms.or_else(|| blob["received_at_ms"].as_i64())),
+                },
+                "native_type": message_type,
+                "message_request_response_event": blob["messageRequestResponseEvent"],
+                "interpreted": known, "native": blob,
             }),
         });
     }
@@ -1321,12 +1471,13 @@ fn emit_message(
         .map(|attachment| attachment_record(store, attachment, &context))
         .collect();
 
+    let identity_source_phone = source_e164.clone();
     let message = ChatMessage {
         parser: PARSER_NAME,
         platform: PLATFORM,
         app: APP,
         conversation: Conversation {
-            id: conversation_id,
+            id: conversation_id.clone(),
             display_name: conv.name.clone(),
             participants,
         },
@@ -1392,7 +1543,58 @@ fn emit_message(
         }),
     };
 
+    let conversation_kind = if conv.conv_type.as_deref() == Some("group") || conv.group_id.is_some()
+    {
+        ConversationKind::Group
+    } else if conv.conv_type.as_deref() == Some("private") || conv.service_id.is_some() {
+        ConversationKind::Direct
+    } else {
+        ConversationKind::Unknown
+    };
+    let mut identity_sender = if matches!(direction, Direction::Outgoing) {
+        Some(directory.owner_account())
+    } else if let Some(service) = &source_service_id {
+        Some(directory.author_account(service))
+    } else if conversation_kind == ConversationKind::Direct {
+        Some(directory.account(&conversation_id, conv))
+    } else {
+        None
+    };
+    if let (Some(account), Some(phone)) = (&mut identity_sender, identity_source_phone) {
+        account.identifiers.push(Identifier::new(
+            IdentifierNamespace::Phone,
+            &phone,
+            "messages.source|json.source",
+        ));
+    }
+    let recipients = if conversation_kind == ConversationKind::Direct {
+        vec![if matches!(direction, Direction::Outgoing) {
+            directory.account(&conversation_id, conv)
+        } else {
+            directory.owner_account()
+        }]
+    } else {
+        Vec::new()
+    };
+    let identity = MessageIdentity {
+        schema: MESSAGE_IDENTITY_SCHEMA.into(),
+        conversation_id: conversation_id.clone(),
+        conversation_kind,
+        sender: identity_sender,
+        recipients,
+        counted_message: !matches!(
+            content_kind,
+            "reaction"
+                | "service_or_system"
+                | "group_update"
+                | "expiration_timer_update"
+                | "end_session"
+                | "profile_key_update"
+        ) && !blob["reaction"].is_object(),
+        native_message_id: message_id.clone(),
+    };
     let mut object: ObjectParsed = message.into();
+    object.json["communication_identity"] = serde_json::to_value(identity)?;
     if object.text.is_empty()
         && let Some(text) = structured_text(&blob)
     {

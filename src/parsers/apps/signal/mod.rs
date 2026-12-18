@@ -1,5 +1,5 @@
 //! Signal store implementations, grouped by database schema family.
 
-pub(crate) mod desktop;
+mod desktop;
 
-pub(crate) use desktop::SignalDesktopParser;
+pub use desktop::SignalDesktopParser;

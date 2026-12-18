@@ -3,10 +3,11 @@
 //! - [`core`] defines parser contracts, invocation settings and output types.
 //! - [`input`] assembles evidence sources and provides their contents.
 //! - [`formats`] handles storage formats independently of concrete parsers.
-//! - [`parsers`] contains platform entry points and the parser registry.
+//! - [`parsers`] contains application parsers, OS artefacts and the registry.
 //!
-//! Internal application engines are shared by platform entry points. Public
-//! entry points use platform modules; SQLCipher support lives under `formats::sqlite`.
+//! Application parsers live under [`parsers::apps`], with platform adapters and
+//! shared schema engines together. Existing platform type exports remain
+//! available. SQLCipher support lives under `formats::sqlite`.
 
 pub mod assets;
 pub mod cli;

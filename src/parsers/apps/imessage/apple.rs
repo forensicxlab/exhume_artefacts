@@ -1,7 +1,8 @@
 //! Shared Apple Messages store interpretation used by the iOS and macOS adapters.
 
+use super::identity;
 use crate::core::records::{AppInfo, ChatMessage, Conversation, Direction, MessageState, Party};
-use crate::core::{ObjectParsed, ParserInput, TimelineEvent};
+use crate::core::{ObjectParsed, ParserInput, ParserIssue, ParserIssueCode, TimelineEvent};
 use crate::formats::sqlite::{
     SqliteConnection, SqliteEvidence, SqliteSchema, SqliteStatement, select_column,
 };
@@ -29,14 +30,17 @@ pub(crate) fn run_messages(
     cfg: &MessagesConfig,
     input: ParserInput,
     sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+    diagnostic: &mut dyn FnMut(ParserIssue) -> Result<()>,
 ) -> Result<()> {
-    let evidence = SqliteEvidence::from_input(input, cfg.filename)?;
+    let evidence = SqliteEvidence::from_input_bounded(input, cfg.filename, 512 * 1024 * 1024)?;
     let conn = SqliteConnection::open(evidence.path())?;
     let schema = conn.schema()?;
     validate_schema(&schema)?;
 
+    let directory = identity::Directory::load(&conn, &schema, diagnostic)?;
+    directory.emit_contacts(cfg, &evidence, sink)?;
     emit_chats(cfg, &conn, &schema, &evidence, sink)?;
-    emit_messages(cfg, &conn, &schema, &evidence, sink)?;
+    emit_messages(cfg, &conn, &schema, &evidence, &directory, sink, diagnostic)?;
     emit_attachments(cfg, &conn, &schema, &evidence, sink)?;
 
     Ok(())
@@ -177,6 +181,7 @@ fn emit_chats(
             "platform": cfg.platform,
             "app": cfg.app_label,
             "record_type": "chat",
+            "contact_observation": null,
             "source": source_json(cfg, evidence, "chat", chat_rowid),
             "chat": {
                 "rowid": chat_rowid,
@@ -212,7 +217,9 @@ fn emit_messages(
     conn: &SqliteConnection,
     schema: &SqliteSchema,
     evidence: &SqliteEvidence,
+    directory: &identity::Directory,
     sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+    diagnostic: &mut dyn FnMut(ParserIssue) -> Result<()>,
 ) -> Result<()> {
     let has_handle_join = schema.has_table("handle")
         && schema.has_column("handle", "ROWID")
@@ -243,6 +250,8 @@ fn emit_messages(
             {},
             {},
             m.is_from_me AS is_from_me,
+            {},
+            {},
             {},
             {},
             {},
@@ -393,19 +402,52 @@ fn emit_messages(
             "balloon_bundle_id",
             "balloon_bundle_id"
         ),
+        if schema.has_column("message", "attributedBody") {
+            "CASE WHEN length(m.attributedBody)<=262144 THEN m.attributedBody ELSE NULL END"
+        } else {
+            "NULL"
+        },
+        if schema.has_column("message", "attributedBody") {
+            "length(m.attributedBody)"
+        } else {
+            "NULL"
+        },
     );
 
-    conn.query_rows(&sql, |row| emit_message(cfg, row, evidence, sink))
+    conn.query_rows(&sql, |row| {
+        emit_message(cfg, row, evidence, directory, sink, diagnostic)
+    })
 }
 
 fn emit_message(
     cfg: &MessagesConfig,
     row: &SqliteStatement<'_>,
     evidence: &SqliteEvidence,
+    directory: &identity::Directory,
     sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+    diagnostic: &mut dyn FnMut(ParserIssue) -> Result<()>,
 ) -> Result<()> {
     let message_rowid = row.i64(0).context("message row missing ROWID")?;
-    let text = row.text(2);
+    let source_text = row.text(2);
+    let mut body_source = source_text.as_ref().map(|_| "text");
+    let mut text = source_text.clone();
+    if text.as_deref().is_none_or(|v| v.is_empty()) && row.i64(39).is_some_and(|len| len > 0) {
+        let decoded = row
+            .blob(38)
+            .context("attributedBody exceeds byte limit")
+            .and_then(|bytes| crate::formats::typedstream::backing_string(&bytes));
+        match decoded {
+            Ok(value) => {
+                text = Some(value);
+                body_source = Some("attributedBody");
+            }
+            Err(error) => diagnostic(ParserIssue {
+                code: ParserIssueCode::RecordParse,
+                unit: u64::try_from(message_rowid).ok(),
+                message: format!("message row {message_rowid}, attributedBody: {error}"),
+            })?,
+        }
+    }
     let is_from_me = row.bool(9);
     let classification = classify_message(row, text.as_deref());
     let conversation_id = row
@@ -413,10 +455,23 @@ fn emit_message(
         .map(|id| id.to_string())
         .or_else(|| row.text(23))
         .or_else(|| row.text(24))
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_else(|| format!("message:{message_rowid}"));
     let handle_id = row.text(18);
     let outgoing = is_from_me == Some(true);
 
+    let counted = row.bool(14) != Some(true)
+        && row.bool(15) != Some(true)
+        && row.i64(30).unwrap_or(0) == 0
+        && row.text(29).is_none()
+        && row.i64(28).is_none_or(|code| code == 0);
+    let identity = directory.message(
+        conversation_id.clone(),
+        row.i64(22),
+        row.i64(17),
+        is_from_me,
+        row.text(1),
+        counted,
+    );
     let message = ChatMessage {
         parser: cfg.parser_name,
         platform: cfg.platform,
@@ -472,6 +527,9 @@ fn emit_message(
         details: json!({
             "message": {
                 "rowid": message_rowid,
+                "source_text": source_text,
+                "body_source": body_source,
+                "attributed_body_bytes": row.i64(39),
                 "guid": row.text(1),
                 "display_text": classification.display_text,
                 "subject": row.text(3),
@@ -516,7 +574,9 @@ fn emit_message(
         }),
     };
 
-    sink(message.into())
+    let mut object: ObjectParsed = message.into();
+    object.json["communication_identity"] = serde_json::to_value(identity)?;
+    sink(object)
 }
 
 fn emit_attachments(
@@ -840,7 +900,12 @@ fn can_join_attachments(schema: &SqliteSchema) -> bool {
         && schema.has_column("message_attachment_join", "attachment_id")
 }
 
-fn source_json(cfg: &MessagesConfig, evidence: &SqliteEvidence, table: &str, rowid: i64) -> Value {
+pub(super) fn source_json(
+    cfg: &MessagesConfig,
+    evidence: &SqliteEvidence,
+    table: &str,
+    rowid: i64,
+) -> Value {
     json!({
         "path": evidence.source_label(),
         "table": table,

@@ -1,10 +1,8 @@
 //! iOS WhatsApp adapter for the shared application engine.
 
+use super::apple::{WhatsAppConfig, extract_whatsapp_timeline, run_whatsapp};
 use crate::core::records::AppInfo;
 use crate::core::{CompanionSpec, ObjectParsed, Parser, ParserInput, TimelineEvent};
-use crate::parsers::apps::whatsapp::apple::{
-    WhatsAppConfig, extract_whatsapp_timeline, run_whatsapp,
-};
 use anyhow::Result;
 
 const PARSER_NAME: &str = "mobile_ios_whatsapp";
@@ -16,6 +14,9 @@ const SCHEMA_VARIANT: &str = "ios_whatsapp_chatstorage_coredata_v1";
 const SQLITE_COMPANIONS: &[CompanionSpec] = &[
     CompanionSpec::optional_suffix("sqlite_wal", "-wal"),
     CompanionSpec::optional_suffix("sqlite_shm", "-shm"),
+    CompanionSpec::optional_sibling("contacts", "ContactsV2.sqlite"),
+    CompanionSpec::optional_sibling("contacts_wal", "ContactsV2.sqlite-wal"),
+    CompanionSpec::optional_sibling("contacts_shm", "ContactsV2.sqlite-shm"),
 ];
 
 const IOS_CONFIG: WhatsAppConfig = WhatsAppConfig {
@@ -63,7 +64,19 @@ impl Parser for IosWhatsAppParser {
         input: ParserInput,
         sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
     ) -> Result<()> {
-        run_whatsapp(&IOS_CONFIG, input, sink)
+        self.run_into_with_diagnostics(input, sink, &mut |issue| {
+            log::warn!("{}", issue.message);
+            Ok(())
+        })
+    }
+
+    fn run_into_with_diagnostics(
+        &self,
+        input: ParserInput,
+        sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+        diagnostic: &mut dyn FnMut(crate::ParserIssue) -> Result<()>,
+    ) -> Result<()> {
+        run_whatsapp(&IOS_CONFIG, input, sink, diagnostic)
     }
 }
 

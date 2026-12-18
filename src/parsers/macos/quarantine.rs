@@ -9,7 +9,7 @@ use crate::core::{CompanionSpec, ObjectParsed, Parser, ParserInput, TimelineEven
 use crate::formats::sqlite::sqlite_source_json;
 use crate::formats::sqlite::{SqliteConnection, SqliteEvidence, SqliteSchema, select_column};
 use crate::formats::timestamps::apple_absolute_to_json;
-use crate::parsers::macos::common::util::non_empty;
+use crate::parsers::util::non_empty;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 

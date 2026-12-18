@@ -2,15 +2,15 @@
 //!
 //! The desktop Messages store uses the identical schema to the iOS `sms.db`, so
 //! this parser reuses the shared Apple Messages engine
-//! ([`crate::parsers::apps::imessage`]) with a macOS config: only the
+//! with a macOS config: only the
 //! parser name, platform tag, app label and materialized filename differ. It
 //! emits the canonical `chat.v1` envelope (`mobile.communication.message` /
 //! `mobile.communication.attachment`) so attachment-ref harvesting and any chat
 //! UI work across platforms.
 
+use super::apple::{MessagesConfig, extract_message_timeline, run_messages};
 use crate::core::records::AppInfo;
 use crate::core::{CompanionSpec, ObjectParsed, Parser, ParserInput, TimelineEvent};
-use crate::parsers::apps::imessage::{MessagesConfig, extract_message_timeline, run_messages};
 use anyhow::Result;
 
 const PARSER_NAME: &str = "macos_imessage";
@@ -56,7 +56,18 @@ impl Parser for MacosIMessageParser {
         input: ParserInput,
         sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
     ) -> Result<()> {
-        run_messages(&MACOS_CONFIG, input, sink)
+        self.run_into_with_diagnostics(input, sink, &mut |issue| {
+            log::warn!("{}", issue.message);
+            Ok(())
+        })
+    }
+    fn run_into_with_diagnostics(
+        &self,
+        input: ParserInput,
+        sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+        diagnostic: &mut dyn FnMut(crate::ParserIssue) -> Result<()>,
+    ) -> Result<()> {
+        run_messages(&MACOS_CONFIG, input, sink, diagnostic)
     }
 }
 
@@ -121,11 +132,11 @@ mod tests {
             Ok(())
         })?;
 
-        // 1 chat + 1 message (no attachments)
-        assert_eq!(objects.len(), 2);
-        assert_eq!(objects[0].kind, "mobile.communication.chat");
-        assert_eq!(objects[0].json["platform"], "macos");
-        let message = &objects[1];
+        // 1 handle observation + 1 chat + 1 message (no attachments)
+        assert_eq!(objects.len(), 3);
+        assert_eq!(objects[1].kind, "mobile.communication.chat");
+        assert_eq!(objects[1].json["platform"], "macos");
+        let message = &objects[2];
         assert_eq!(message.kind, "mobile.communication.message");
         assert_eq!(message.json["schema"], "chat.v1");
         assert_eq!(message.json["platform"], "macos");

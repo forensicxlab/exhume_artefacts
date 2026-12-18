@@ -1,6 +1,6 @@
 [package]
 name = "exhume_artefacts"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Digital forensics artefact parser library and CLI for Exhume."
@@ -38,7 +38,7 @@ hex = "0.4"
 libsqlite3-sys = "0.30.1"
 plist = "1.7"
 scroll = "0.12"
-exhume_filesystem = "=0.7.1"
+exhume_filesystem = "=0.8.0"
 log = "0.4.25"
 clap = { version = "4.5", features = ["cargo"] }
 clap-num = "1.1.1"
@@ -51,6 +51,11 @@ aes-gcm = { version = "0.10", features = ["zeroize"] }
 cbc = { version = "0.1", features = ["zeroize"] }
 hmac = "0.12"
 subtle = "2.6"
+quick-xml = "0.41"
+zip = { version = "=7.2.0", default-features = false, features = ["deflate"] }
 des = { version = "0.8", features = ["zeroize"] }
 blowfish = { version = "0.9.1", features = ["zeroize"] }
 pbkdf2 = "0.12"
+phonenumber = "=0.3.10"
+uuid = "1"
+crabstep = { version = "=0.7.0", features = ["foundation"] }

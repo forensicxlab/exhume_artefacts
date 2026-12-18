@@ -77,6 +77,13 @@ impl MasterKey {
     pub fn guid(&self) -> &str {
         &self.guid
     }
+
+    /// Explicitly expose the recovered 64-byte key for an analyst-controlled
+    /// in-memory view or consumer. This does not change redacted Debug output
+    /// or make keys serializable. The caller must erase any copies it retains.
+    pub fn expose(&self) -> &[u8; 64] {
+        &self.bytes
+    }
 }
 
 impl fmt::Debug for MasterKey {

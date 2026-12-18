@@ -1,36 +1,31 @@
-//! iOS artefact parser entry points.
+//! iOS operating-system artefacts and platform-oriented parser exports.
+//!
+//! Application implementations live under `crate::parsers::apps`.
 
 pub(crate) mod applications;
-pub(crate) mod calendar;
 pub(crate) mod callhistory;
 pub(crate) mod contacts;
 pub(crate) mod datausage;
-pub(crate) mod imessage;
 pub(crate) mod interactionc;
 pub(crate) mod knowledgec;
-pub(crate) mod mail;
-pub(crate) mod notes;
-pub(crate) mod photos;
 pub(crate) mod routined;
-pub(crate) mod safari;
 pub(crate) mod tcc;
-pub(crate) mod whatsapp;
 
+pub use crate::parsers::apps::calendar::IosCalendarParser;
+pub use crate::parsers::apps::imessage::IosIMessageParser;
+pub use crate::parsers::apps::mail::IosMailParser;
+pub use crate::parsers::apps::notes::IosNotesParser;
+pub use crate::parsers::apps::photos::IosPhotosParser;
+pub use crate::parsers::apps::safari::IosSafariParser;
+pub use crate::parsers::apps::whatsapp::IosWhatsAppParser;
 pub use applications::{
     IosAppContainerParser, IosAppManifestParser, IosFrontboardParser, IosIconStateParser,
     IosMobileInstallationLogParser,
 };
-pub use calendar::IosCalendarParser;
 pub use callhistory::IosCallHistoryParser;
 pub use contacts::IosContactsParser;
 pub use datausage::IosDataUsageParser;
-pub use imessage::IosIMessageParser;
 pub use interactionc::IosInteractionCParser;
 pub use knowledgec::IosKnowledgeCParser;
-pub use mail::IosMailParser;
-pub use notes::IosNotesParser;
-pub use photos::IosPhotosParser;
 pub use routined::IosRoutinedParser;
-pub use safari::IosSafariParser;
 pub use tcc::IosTccParser;
-pub use whatsapp::IosWhatsAppParser;

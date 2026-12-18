@@ -1,4 +1,4 @@
-//! String and URL helpers shared by the macOS parsers.
+//! String and URL helpers shared by application and operating-system parsers.
 
 /// Return `None` for `None` or all-whitespace strings, otherwise the original.
 pub(crate) fn non_empty(value: Option<String>) -> Option<String> {

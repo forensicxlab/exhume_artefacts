@@ -1478,3 +1478,40 @@ fn rejects_a_database_that_is_not_signal() {
         "not a Signal Desktop database: missing column(s) conversations.json"
     );
 }
+
+#[test]
+fn conversation_events_preserve_source_and_native_values_without_becoming_messages() -> Result<()> {
+    for (native_type, interpreted) in [
+        ("message-request-response-event", true),
+        ("future-event", false),
+    ] {
+        let sql = format!(
+            "{} UPDATE messages SET type='{native_type}', json='{{\"messageRequestResponseEvent\":\"accept\"}}' WHERE id='m12';",
+            current_schema()
+        );
+        let (records, issues) = parse_with_issues(&sql, false)?;
+        let events = of_kind(&records, CONVERSATION_EVENT_KIND);
+        assert_eq!(events.len(), 3);
+        let event = events
+            .iter()
+            .find(|event| event.json["source"]["id"] == "m12")
+            .unwrap();
+        assert_eq!(event.json["source"]["id"], "m12");
+        assert_eq!(event.json["native_type"], native_type);
+        assert_eq!(event.json["interpreted"], interpreted);
+        assert_eq!(
+            event.json["native"]["messageRequestResponseEvent"],
+            "accept"
+        );
+        assert!(event.json.get("direction").is_none());
+        assert!(event.json.get("state").is_none());
+        assert!(
+            !messages(&records)
+                .iter()
+                .any(|record| record.json["source"]["id"] == "m12")
+        );
+        assert_eq!(issues.len(), usize::from(!interpreted));
+        assert_eq!(SignalDesktopParser.extract_timeline_events(event).len(), 1);
+    }
+    Ok(())
+}

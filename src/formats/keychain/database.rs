@@ -490,6 +490,23 @@ impl<'a> UnlockedKeychain<'a> {
             }
         }
         let item = selected.ok_or(KeychainError::ItemNotFound)?;
+        self.recover_generic_password_at(item.record_offset(), cancel)
+    }
+
+    /// Recover a generic-password record by its exact acquired-file offset.
+    /// This keeps distinct records with identical display selectors distinct.
+    pub fn recover_generic_password_at(
+        &self,
+        offset: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RecoveredPassword> {
+        check_cancel(cancel)?;
+        let item = self
+            .file
+            .generic_passwords()?
+            .into_iter()
+            .find(|item| item.record_offset() == offset)
+            .ok_or(KeychainError::ItemNotFound)?;
         let payload = item.record.data(GENERIC_HEADER_BYTES)?;
         if payload.bytes.len() < 36 || &payload.bytes[..4] != b"ssgp" {
             return Err(KeychainError::UnsupportedProtection);

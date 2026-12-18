@@ -97,6 +97,7 @@ struct ConfigFields {
 pub struct SignalKeyEnvelope {
     kind: EnvelopeKind,
     bytes: Zeroizing<Vec<u8>>,
+    retained_key: Option<ParserSecret>,
 }
 impl fmt::Debug for SignalKeyEnvelope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -128,13 +129,23 @@ impl SignalKeyEnvelope {
             } else {
                 EnvelopeKind::Unsupported
             };
-            Ok(Self { kind, bytes })
+            let retained_key = fields.key.0.take().and_then(|mut key| {
+                let bytes = Zeroizing::new(std::mem::take(&mut *key).into_bytes());
+                check_key(&bytes).ok()?;
+                Some(ParserSecret::new(bytes.to_vec()))
+            });
+            Ok(Self {
+                kind,
+                bytes,
+                retained_key,
+            })
         } else if let Some(mut key) = fields.key.0.take() {
             let bytes = Zeroizing::new(std::mem::take(&mut *key).into_bytes());
             check_key(&bytes)?;
             Ok(Self {
                 kind: EnvelopeKind::Plaintext,
                 bytes,
+                retained_key: None,
             })
         } else {
             Err(SignalRecoveryError::InvalidConfiguration)
@@ -145,6 +156,13 @@ impl SignalKeyEnvelope {
     }
     pub fn plaintext_key(&self) -> Option<ParserSecret> {
         (self.kind == EnvelopeKind::Plaintext).then(|| ParserSecret::new(self.bytes.to_vec()))
+    }
+    /// Alternative recorded key. Never an automatic fallback for encryptedKey;
+    /// callers must validate it against the acquired database and obtain consent.
+    pub fn retained_plaintext_key(&self) -> Option<ParserSecret> {
+        self.retained_key
+            .as_ref()
+            .map(|key| ParserSecret::new(key.expose().to_vec()))
     }
     /// Discover the required GUID without recovering a secret.
     pub fn windows_master_key_guid(

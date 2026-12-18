@@ -249,6 +249,31 @@ fn selects_exactly_and_distinguishes_missing_and_ambiguous_items_and_keys() {
             .unwrap_err(),
         KeychainError::AmbiguousItem
     );
+    let unlocked = unlock(&duplicate);
+    for (offset, expected) in [
+        (ALPHA, b"SYNTHETIC-ALPHA-SECRET".as_slice()),
+        (BETA, b"SYNTHETIC-BETA-SECRET".as_slice()),
+    ] {
+        assert_eq!(
+            unlocked
+                .recover_generic_password_at(offset, None)
+                .unwrap()
+                .expose(),
+            expected
+        );
+    }
+    assert_eq!(
+        unlocked
+            .recover_generic_password_at(ALPHA + 1, None)
+            .unwrap_err(),
+        KeychainError::ItemNotFound
+    );
+    assert_eq!(
+        unlocked
+            .recover_generic_password_at(ALPHA, Some(&AtomicBool::new(true)))
+            .unwrap_err(),
+        KeychainError::Cancelled
+    );
 }
 
 #[test]

@@ -1,4 +1,6 @@
 pub mod context;
+/// Source observations and typed identifiers shared by contact/chat parsers.
+pub mod identity;
 pub mod parser;
 pub(crate) mod records;
 pub mod timeliner;

@@ -36,17 +36,17 @@ pub fn build_registry() -> ParserRegistry {
 
     m.insert(
         "windows_pml",
-        Arc::new(windows::WindowsPmlParser) as Arc<dyn Parser>,
+        Arc::new(apps::procmon::WindowsPmlParser) as Arc<dyn Parser>,
     );
 
     m.insert(
         "mobile_ios_whatsapp",
-        Arc::new(ios::IosWhatsAppParser) as Arc<dyn Parser>,
+        Arc::new(apps::whatsapp::IosWhatsAppParser) as Arc<dyn Parser>,
     );
 
     m.insert(
         "mobile_ios_imessage",
-        Arc::new(ios::IosIMessageParser) as Arc<dyn Parser>,
+        Arc::new(apps::imessage::IosIMessageParser) as Arc<dyn Parser>,
     );
 
     m.insert(
@@ -61,7 +61,7 @@ pub fn build_registry() -> ParserRegistry {
 
     m.insert(
         "mobile_ios_safari",
-        Arc::new(ios::IosSafariParser) as Arc<dyn Parser>,
+        Arc::new(apps::safari::IosSafariParser) as Arc<dyn Parser>,
     );
 
     m.insert(
@@ -91,17 +91,17 @@ pub fn build_registry() -> ParserRegistry {
 
     m.insert(
         "mobile_ios_photos",
-        Arc::new(ios::IosPhotosParser) as Arc<dyn Parser>,
+        Arc::new(apps::photos::IosPhotosParser) as Arc<dyn Parser>,
     );
 
     m.insert(
         "mobile_ios_calendar",
-        Arc::new(ios::IosCalendarParser) as Arc<dyn Parser>,
+        Arc::new(apps::calendar::IosCalendarParser) as Arc<dyn Parser>,
     );
 
     m.insert(
         "mobile_ios_mail",
-        Arc::new(ios::IosMailParser) as Arc<dyn Parser>,
+        Arc::new(apps::mail::IosMailParser) as Arc<dyn Parser>,
     );
 
     m.insert(
@@ -111,7 +111,7 @@ pub fn build_registry() -> ParserRegistry {
 
     m.insert(
         "mobile_ios_notes",
-        Arc::new(ios::IosNotesParser) as Arc<dyn Parser>,
+        Arc::new(apps::notes::IosNotesParser) as Arc<dyn Parser>,
     );
 
     m.insert(
@@ -141,27 +141,32 @@ pub fn build_registry() -> ParserRegistry {
 
     m.insert(
         "macos_safari",
-        Arc::new(macos::MacosSafariParser) as Arc<dyn Parser>,
+        Arc::new(apps::safari::MacosSafariParser) as Arc<dyn Parser>,
     );
 
     m.insert(
         "macos_chromium",
-        Arc::new(macos::MacosChromiumParser) as Arc<dyn Parser>,
+        Arc::new(apps::chromium::MacosChromiumParser) as Arc<dyn Parser>,
     );
 
     m.insert(
         "macos_firefox",
-        Arc::new(macos::MacosFirefoxParser) as Arc<dyn Parser>,
+        Arc::new(apps::firefox::MacosFirefoxParser) as Arc<dyn Parser>,
+    );
+
+    m.insert(
+        "macos_contacts",
+        Arc::new(macos::MacosContactsParser) as Arc<dyn Parser>,
     );
 
     m.insert(
         "macos_imessage",
-        Arc::new(macos::MacosIMessageParser) as Arc<dyn Parser>,
+        Arc::new(apps::imessage::MacosIMessageParser) as Arc<dyn Parser>,
     );
 
     m.insert(
         "macos_whatsapp",
-        Arc::new(macos::MacosWhatsAppParser) as Arc<dyn Parser>,
+        Arc::new(apps::whatsapp::MacosWhatsAppParser) as Arc<dyn Parser>,
     );
 
     m.insert(

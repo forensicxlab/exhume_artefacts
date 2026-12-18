@@ -26,6 +26,42 @@ pub(crate) struct SqliteSourceFile {
 }
 
 impl SqliteEvidence {
+    /// Stage a selected SQLite source set from a borrowed provider. Applications
+    /// choose the source set and translate their companion roles; this storage
+    /// layer accepts only the ordinary primary/WAL/SHM contract.
+    pub(crate) fn from_sources_bounded(
+        primary: &ParserSource,
+        companions: &[ParserSource],
+        provider: &mut dyn ParserFileProvider,
+        filename: &str,
+        maximum: usize,
+    ) -> Result<Self> {
+        let tempdir = tempfile::tempdir()?;
+        let path = tempdir.path().join(filename);
+        copy_source_to_path(provider, primary, &path, Some(maximum))?;
+        let mut source_files = vec![source_file_from_parser_source(primary)];
+        let mut copied_sidecars = Vec::new();
+        for companion in companions {
+            if let Some(suffix) = sqlite_suffix_for_role(&companion.role) {
+                copy_source_to_path(
+                    provider,
+                    companion,
+                    &append_suffix(&path, suffix)?,
+                    Some(maximum),
+                )?;
+                source_files.push(source_file_from_parser_source(companion));
+                copied_sidecars.push(suffix.trim_start_matches('-').into());
+            }
+        }
+        Ok(Self {
+            _tempdir: tempdir,
+            path,
+            source_label: primary.original_path.clone(),
+            copied_sidecars,
+            source_files,
+        })
+    }
+
     pub(crate) fn from_input(input: ParserInput, filename: &str) -> Result<Self> {
         Self::from_input_with_limit(input, filename, None)
     }

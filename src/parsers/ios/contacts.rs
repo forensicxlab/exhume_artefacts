@@ -1,3 +1,6 @@
+use crate::core::identity::{
+    AccountReference, ContactObservation, Identifier, IdentifierNamespace, ObservedName,
+};
 use crate::core::{CompanionSpec, ObjectParsed, Parser, ParserInput, TimelineEvent};
 use crate::formats::sqlite::{SqliteConnection, SqliteEvidence, SqliteSchema, select_column};
 use crate::formats::timestamps::apple_absolute_to_json;
@@ -221,11 +224,52 @@ fn emit_persons(
         let entries = multivalues.get(&person_rowid);
         let phones = collect_values(entries, "phone");
         let emails = collect_values(entries, "email");
+        let identifiers = entries
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let namespace = match property_kind(entry.property) {
+                    "phone" => IdentifierNamespace::Phone,
+                    "email" => IdentifierNamespace::Email,
+                    _ => return None,
+                };
+                entry.value.as_deref().map(|value| {
+                    Identifier::new(namespace, value, &format!("contact.entries[{index}].value"))
+                })
+            })
+            .collect();
+        let observation = ContactObservation::new(
+            AccountReference {
+                local_id: format!("ABPerson:{person_rowid}"),
+                provider: "address_book".into(),
+                identifiers,
+                is_self: None,
+            },
+            [
+                (&Some(display_name.clone()), "display_name"),
+                (&nickname, "nickname"),
+                (&organization, "organization"),
+            ]
+            .into_iter()
+            .filter_map(|(value, kind)| {
+                value
+                    .as_ref()
+                    .filter(|v| !v.is_empty())
+                    .map(|value| ObservedName {
+                        value: value.clone(),
+                        kind: kind.into(),
+                        field: format!("contact.{kind}"),
+                    })
+            })
+            .collect(),
+        );
 
         let json = json!({
             "platform": "ios",
             "app": "contacts",
             "record_type": "person",
+            "contact_observation": observation,
             "source": source_json(evidence, person_rowid),
             "timestamps": {
                 "created": apple_absolute_to_json(row.f64(9)),
@@ -357,7 +401,7 @@ fn source_json(evidence: &SqliteEvidence, rowid: i64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::IosContactsParser;
+    use super::{ContactObservation, IdentifierNamespace, IosContactsParser};
     use crate::Parser;
     use crate::core::ParserInput;
     use crate::formats::sqlite::SqliteConnection;
@@ -430,6 +474,18 @@ mod tests {
         assert_eq!(alice.kind, "mobile.contact.person");
         assert_eq!(alice.json["contact"]["display_name"], "Alice Smith");
         assert_eq!(alice.json["contact"]["phones"][0]["value"], "+15551234567");
+        let observation: ContactObservation =
+            serde_json::from_value(alice.json["contact_observation"].clone())?;
+        assert_eq!(observation.account.local_id, "ABPerson:1");
+        assert_eq!(observation.account.is_self, None);
+        assert!(
+            observation
+                .account
+                .identifiers
+                .iter()
+                .any(|id| id.namespace == IdentifierNamespace::Email
+                    && id.canonical.as_deref() == Some("alice@example.com"))
+        );
         assert_eq!(alice.json["contact"]["phones"][0]["label"], "Mobile");
         assert_eq!(
             alice.json["contact"]["emails"][0]["value"],

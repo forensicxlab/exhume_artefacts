@@ -1,8 +1,8 @@
 //! iOS Apple Messages adapter for the shared application engine.
 
+use super::apple::{MessagesConfig, extract_message_timeline, run_messages};
 use crate::core::records::AppInfo;
 use crate::core::{CompanionSpec, ObjectParsed, Parser, ParserInput, TimelineEvent};
-use crate::parsers::apps::imessage::{MessagesConfig, extract_message_timeline, run_messages};
 use anyhow::Result;
 
 const PARSER_NAME: &str = "mobile_ios_imessage";
@@ -50,7 +50,18 @@ impl Parser for IosIMessageParser {
         input: ParserInput,
         sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
     ) -> Result<()> {
-        run_messages(&IOS_CONFIG, input, sink)
+        self.run_into_with_diagnostics(input, sink, &mut |issue| {
+            log::warn!("{}", issue.message);
+            Ok(())
+        })
+    }
+    fn run_into_with_diagnostics(
+        &self,
+        input: ParserInput,
+        sink: &mut dyn FnMut(ObjectParsed) -> Result<()>,
+        diagnostic: &mut dyn FnMut(crate::ParserIssue) -> Result<()>,
+    ) -> Result<()> {
+        run_messages(&IOS_CONFIG, input, sink, diagnostic)
     }
 }
 
@@ -177,28 +188,28 @@ mod tests {
             Ok(())
         })?;
 
-        assert_eq!(objects.len(), 3);
-        assert_eq!(objects[0].kind, "mobile.communication.chat");
-        assert_eq!(objects[1].kind, "mobile.communication.message");
-        assert_eq!(objects[2].kind, "mobile.communication.attachment");
-        assert_eq!(objects[0].json["participants"][0]["id"], "+15551234567");
-        assert_eq!(objects[1].json["direction"], "outgoing");
+        assert_eq!(objects.len(), 4);
+        assert_eq!(objects[1].kind, "mobile.communication.chat");
+        assert_eq!(objects[2].kind, "mobile.communication.message");
+        assert_eq!(objects[3].kind, "mobile.communication.attachment");
+        assert_eq!(objects[1].json["participants"][0]["id"], "+15551234567");
+        assert_eq!(objects[2].json["direction"], "outgoing");
         // Canonical envelope: body at the top level, app-specific under details.
-        assert_eq!(objects[1].json["schema"], "chat.v1");
-        assert_eq!(objects[1].json["body"], "hello");
-        assert_eq!(objects[1].json["app"]["label"], "iMessage");
-        assert_eq!(objects[1].json["conversation"]["id"], "1");
-        assert_eq!(objects[1].json["sender"]["is_self"], true);
+        assert_eq!(objects[2].json["schema"], "chat.v1");
+        assert_eq!(objects[2].json["body"], "hello");
+        assert_eq!(objects[2].json["app"]["label"], "iMessage");
+        assert_eq!(objects[2].json["conversation"]["id"], "1");
+        assert_eq!(objects[2].json["sender"]["is_self"], true);
         assert_eq!(
-            objects[1].json["details"]["message"]["display_text"],
+            objects[2].json["details"]["message"]["display_text"],
             "hello"
         );
         assert_eq!(
-            objects[1].json["timestamps"]["message"]["rfc3339"],
+            objects[2].json["timestamps"]["message"]["rfc3339"],
             "2001-01-01T00:00:01+00:00"
         );
-        assert_eq!(objects[2].json["attachment"]["kind"], "image");
-        assert_eq!(objects[2].json["attachment"]["total_bytes"], 1234);
+        assert_eq!(objects[3].json["attachment"]["kind"], "image");
+        assert_eq!(objects[3].json["attachment"]["total_bytes"], 1234);
 
         Ok(())
     }

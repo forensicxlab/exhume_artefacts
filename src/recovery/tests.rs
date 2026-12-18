@@ -83,3 +83,21 @@ fn protected_fields_never_fall_back_and_diagnostics_do_not_echo_values() {
         SignalKeyEnvelope::parse(format!(r#"{{"key":"{key}","key":"{key}"}}"#).as_bytes()).is_err()
     );
 }
+
+#[test]
+fn dual_field_configuration_retains_only_a_redacted_explicit_alternative() {
+    let mut value = vectors()["macos_config"].clone();
+    value["key"] = vectors()["database_key"].clone();
+    let envelope = SignalKeyEnvelope::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(envelope.kind(), EnvelopeKind::V10);
+    assert!(envelope.plaintext_key().is_none());
+    assert_eq!(
+        envelope.retained_plaintext_key().unwrap().expose(),
+        value["key"].as_str().unwrap().as_bytes()
+    );
+    assert!(!format!("{envelope:?}").contains(value["key"].as_str().unwrap()));
+    value["key"] = serde_json::json!("bad alternative");
+    let envelope = SignalKeyEnvelope::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(envelope.kind(), EnvelopeKind::V10);
+    assert!(envelope.retained_plaintext_key().is_none());
+}
