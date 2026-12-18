@@ -39,6 +39,9 @@ pub fn decode(content: &[u8], docx: bool) -> Result<Vec<Passage>> {
     if archive.len() > 4096 {
         bail!("DOCX archive contains too many members");
     }
+    archive
+        .validate_header_consistency()
+        .context("Inconsistent DOCX ZIP headers")?;
     let mut file = archive
         .by_name("word/document.xml")
         .context("DOCX body is missing")?;
@@ -157,6 +160,21 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].locator, "paragraph:1");
         assert_eq!(result[0].text, "A & <B>\tC\nD\nE");
+    }
+
+    #[test]
+    fn docx_rejects_conflicting_local_and_central_headers() {
+        let valid = docx("<document><p><r><t>Evidence</t></r></p></document>");
+        assert_eq!(decode(&valid, true).unwrap()[0].text, "Evidence");
+
+        // The fixed local header is 30 bytes. Leave the central directory
+        // intact while changing either the local filename or compression.
+        for offset in [30, 8] {
+            let mut corrupted = valid.clone();
+            corrupted[offset] ^= 1;
+            let error = decode(&corrupted, true).unwrap_err();
+            assert!(error.to_string().contains("Inconsistent DOCX ZIP headers"));
+        }
     }
 
     #[test]

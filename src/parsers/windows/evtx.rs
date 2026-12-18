@@ -5,6 +5,11 @@ use serde_json::json;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+fn record_timestamp(timestamp: evtx::Timestamp) -> Result<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(&timestamp.to_string())
+        .context("EVTX: invalid record timestamp")
+}
+
 use crate::core::{ObjectParsed, Parser, ParserInput, ParserIssue, ParserIssueCode, TimelineEvent};
 
 /// Parser for Windows EVTX event log files.
@@ -28,7 +33,6 @@ impl Default for WindowsEvtxParser {
     /// - best-effort mode enabled
     fn default() -> Self {
         let settings = ParserSettings::default()
-            .num_threads(1)
             .indent(false)
             .validate_checksums(true);
 
@@ -134,9 +138,10 @@ impl WindowsEvtxParser {
                 // - `timestamp` is RFC3339 (human-friendly)
                 // - `timestamp_unix` is Unix epoch seconds
                 // - `timestamp_unix_ms` is Unix epoch milliseconds
-                let ts_rfc3339 = xml.timestamp.to_rfc3339();
-                let ts_unix = xml.timestamp.timestamp();
-                let ts_unix_ms = xml.timestamp.timestamp_millis();
+                let timestamp = record_timestamp(xml.timestamp)?;
+                let ts_rfc3339 = timestamp.to_rfc3339();
+                let ts_unix = timestamp.timestamp();
+                let ts_unix_ms = timestamp.timestamp_millis();
 
                 // Emit a normalized `ObjectParsed` representing the event.
                 sink(ObjectParsed {
@@ -232,6 +237,28 @@ impl Parser for WindowsEvtxParser {
             ParserInput::Compound(_) => {
                 anyhow::bail!("windows_evtx does not support compound parser input")
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_filetime_precision_and_pre_epoch_time() {
+        for (text, seconds, millis) in [
+            (
+                "2016-07-08T18:12:51.681640800+00:00",
+                1468001571,
+                1468001571681,
+            ),
+            ("1969-12-31T23:59:59.999999900+00:00", -1, -1),
+        ] {
+            let timestamp = record_timestamp(text.parse().unwrap()).unwrap();
+            assert_eq!(timestamp.to_rfc3339(), text);
+            assert_eq!(timestamp.timestamp(), seconds);
+            assert_eq!(timestamp.timestamp_millis(), millis);
         }
     }
 }

@@ -5,8 +5,8 @@ use super::sqlcipher::{SqlCipherError, SqlCipherKey, SqlCipherProfile};
 use anyhow::{Context, Result, bail};
 use libsqlite3_sys as ffi;
 use std::ffi::{CStr, CString};
-#[cfg(feature = "sqlcipher")]
 use std::fs;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::ptr;
 
@@ -29,6 +29,11 @@ impl SqliteConnection {
         }
         #[cfg(feature = "sqlcipher")]
         {
+            let page_size = match profile {
+                SqlCipherProfile::SqlCipher3 => 1024,
+                SqlCipherProfile::SqlCipher4 => 4096,
+            };
+            validate_wal_page_size(path, Some(page_size))?;
             // SQLite accepts a zero-byte file as a new database even without
             // CREATE. It cannot establish that a supplied key is correct.
             if fs::metadata(path)?.len() == 0 {
@@ -72,6 +77,7 @@ impl SqliteConnection {
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        validate_wal_page_size(path, None)?;
         let conn =
             Self::open_with_flags(path, ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_NOMUTEX)?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
@@ -153,6 +159,51 @@ impl SqliteConnection {
     pub(crate) fn schema(&self) -> Result<SqliteSchema> {
         SqliteSchema::load(self)
     }
+}
+
+/// Mitigate CVE-2026-119375 before the native library reads staged evidence.
+/// SQLCipher hides the database header, so its supported profile supplies the
+/// page size. Plain SQLite records 65536 as the special two-byte value 1.
+fn validate_wal_page_size(path: &Path, cipher_page_size: Option<u32>) -> Result<()> {
+    let mut wal_path = path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let mut wal = match fs::File::open(Path::new(&wal_path)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("Cannot inspect SQLite WAL"),
+    };
+    if wal.metadata()?.len() == 0 {
+        return Ok(());
+    }
+    let mut wal_header = [0; 32];
+    wal.read_exact(&mut wal_header)
+        .context("Truncated SQLite WAL header")?;
+    let wal_page_size = u32::from_be_bytes(wal_header[8..12].try_into()?);
+    if !matches!(&wal_header[..4], [0x37, 0x7f, 0x06, 0x82 | 0x83])
+        || !(512..=65536).contains(&wal_page_size)
+        || !wal_page_size.is_power_of_two()
+    {
+        bail!("Invalid SQLite WAL header");
+    }
+    let database_page_size = if let Some(size) = cipher_page_size {
+        size
+    } else {
+        let mut header = [0; 18];
+        fs::File::open(path)?
+            .read_exact(&mut header)
+            .context("Truncated SQLite database header with WAL")?;
+        if &header[..16] != b"SQLite format 3\0" {
+            bail!("Invalid SQLite database header with WAL");
+        }
+        match u16::from_be_bytes(header[16..18].try_into()?) {
+            1 => 65536,
+            size => u32::from(size),
+        }
+    };
+    if database_page_size != wal_page_size {
+        bail!("SQLite database and WAL page sizes differ");
+    }
+    Ok(())
 }
 
 impl Drop for SqliteConnection {
@@ -274,5 +325,70 @@ fn sqlite_error(handle: *mut ffi::sqlite3) -> String {
         CStr::from_ptr(ffi::sqlite3_errmsg(handle))
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+
+    fn headers(path: &Path, database_size: u16, wal_size: u32) -> std::path::PathBuf {
+        let mut header = [0; 100];
+        header[..16].copy_from_slice(b"SQLite format 3\0");
+        header[16..18].copy_from_slice(&database_size.to_be_bytes());
+        fs::write(path, header).unwrap();
+        let mut wal = [0; 32];
+        wal[..4].copy_from_slice(&[0x37, 0x7f, 0x06, 0x82]);
+        wal[8..12].copy_from_slice(&wal_size.to_be_bytes());
+        let mut wal_path = path.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_path);
+        fs::write(&wal_path, wal).unwrap();
+        wal_path
+    }
+
+    #[test]
+    fn rejects_mismatched_page_sizes_before_opening_sqlite() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("evidence.sqlite");
+        headers(&path, 4096, 1024);
+        let error = SqliteConnection::open(&path).err().unwrap();
+        assert!(error.to_string().contains("page sizes differ"));
+    }
+
+    #[test]
+    fn supports_sqlite_page_size_encoding_and_cipher_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("evidence.sqlite");
+        for (database_size, wal_size) in [(512, 512), (4096, 4096), (1, 65536)] {
+            headers(&path, database_size, wal_size);
+            validate_wal_page_size(&path, None).unwrap();
+        }
+        for page_size in [1024, 4096] {
+            headers(&path, 0, page_size);
+            // Encrypted headers are opaque: only the selected cipher profile
+            // establishes the expected database page size.
+            fs::write(&path, [0xff; 100]).unwrap();
+            validate_wal_page_size(&path, Some(page_size)).unwrap();
+            assert!(validate_wal_page_size(&path, Some(page_size * 2)).is_err());
+        }
+    }
+
+    #[test]
+    fn handles_absent_empty_and_malformed_wal_headers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("evidence.sqlite");
+        validate_wal_page_size(&path, None).unwrap();
+        let wal_path = headers(&path, 4096, 4096);
+        fs::write(&wal_path, []).unwrap();
+        validate_wal_page_size(&path, None).unwrap();
+        for bytes in [&[0; 31][..], &[0; 32][..]] {
+            fs::write(&wal_path, bytes).unwrap();
+            assert!(validate_wal_page_size(&path, None).is_err());
+        }
+        for wal_size in [0, 1, 513, 131072, u32::MAX] {
+            headers(&path, 4096, wal_size);
+            assert!(validate_wal_page_size(&path, None).is_err());
+        }
     }
 }

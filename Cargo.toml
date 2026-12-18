@@ -26,10 +26,10 @@ sqlcipher-vendored-openssl = ["sqlcipher", "libsqlite3-sys/bundled-sqlcipher-ven
 [dependencies]
 anyhow = "1.0.100"
 base64 = "0.22"
-serde_json = "1.0.145"
+serde_json = "1.0.157"
 serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
-evtx = "0.8.5"
+evtx = { version = "0.17.0", default-features = false }
 goblin = "0.10"
 md5 = "0.7"
 sha2 = "0.10"
@@ -43,7 +43,7 @@ log = "0.4.25"
 clap = { version = "4.5", features = ["cargo"] }
 clap-num = "1.1.1"
 env_logger = "0.11.6"
-exhume_body = "=0.7.0"
+exhume_body = "=0.7.1"
 tempfile = "3.26.0"
 zeroize = "1"
 aes = { version = "0.8", features = ["zeroize"] }
@@ -52,7 +52,7 @@ cbc = { version = "0.1", features = ["zeroize"] }
 hmac = "0.12"
 subtle = "2.6"
 quick-xml = "0.41"
-zip = { version = "=7.2.0", default-features = false, features = ["deflate"] }
+zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 des = { version = "0.8", features = ["zeroize"] }
 blowfish = { version = "0.9.1", features = ["zeroize"] }
 pbkdf2 = "0.12"
